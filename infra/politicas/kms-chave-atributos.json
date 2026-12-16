@@ -1,0 +1,13 @@
+{
+  "Alias": "alias/pipeline-mro-sns",
+  "KeySpec": "SYMMETRIC_DEFAULT",
+  "KeyUsage": "ENCRYPT_DECRYPT",
+  "MultiRegion": false,
+  "RotacaoAutomatica": true,
+  "PeriodoRotacaoDias": 365,
+  "JanelaExclusaoDias": 7,
+  "Tags": {
+    "projeto": "pipeline-mro",
+    "componente": "notificacoes"
+  }
+}

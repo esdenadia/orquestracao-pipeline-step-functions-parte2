@@ -1,0 +1,503 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Projeto de Disciplina - Orquestracao de Pipelines de Dados com AWS Step Functions.
+  Stack 4 (orquestracao): maquina de estados pipeline-mro-principal, Lambdas de validacao e baseline,
+  topico SNS criptografado com chave KMS propria, regra do EventBridge (1 execucao por lote),
+  tabela da quarentena no Catalog (partition projection), logs com retencao curta e painel no CloudWatch.
+
+Parameters:
+  StackFundacao:
+    Type: String
+    Default: glue-pd-fundacao
+    Description: Nome da stack criada com 01_fundacao.yaml.
+  EmailAlertas:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: E-mail que recebe os alertas (precisa confirmar a assinatura pelo link enviado).
+  IncluirJdbc:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: true = roda o CDC da fonte JDBC (stack 03 implantada). false = pula esse passo.
+  BaselinePadraoSeg:
+    Type: Number
+    Default: 900
+    Description: Baseline usado ate existirem 3 execucoes no historico (segundos).
+  Tolerancia:
+    Type: String
+    Default: "1.30"
+    Description: Alerta de lentidao quando a duracao passa de baseline x tolerancia.
+  Versao:
+    Type: String
+    Default: "1"
+    Description: Versao dos artefatos (codigo das Lambdas e definicao ASL) enviados ao S3 pelo implantar.sh.
+
+Resources:
+  # ------------------------------------------------------------------ Logs (retencao curta = custo controlado)
+  LogsLambdaValidar:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/nadia-sf-validar-entrada
+      RetentionInDays: 14
+  LogsLambdaBaseline:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/nadia-sf-comparar-baseline
+      RetentionInDays: 14
+  LogsMaquina:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/vendedlogs/states/pipeline-mro-principal
+      RetentionInDays: 14
+
+  # ------------------------------------------------------------------ Lambda: validar entrada
+  RoleLambdaValidar:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: role-lambda-validar-entrada
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: menor-privilegio
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LerSomenteAZonaBronze
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${B}/bronze/*"
+                  - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+              - Sid: ListarSomenteAZonaBronze
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${B}"
+                  - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+                Condition: { StringLike: { "s3:prefix": "bronze/*" } }
+              - Sid: SchemaEParticoesDaBronze
+                Effect: Allow
+                Action: [glue:GetTable, glue:GetPartitions, glue:BatchCreatePartition]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+                  - !Sub
+                    - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${P}_bronze"
+                    - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+                  - !Sub
+                    - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${P}_bronze/*"
+                    - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+              - Sid: EscreverLogsDaPropriaFuncao
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${LogsLambdaValidar.Arn}"
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: orquestracao }]
+
+  LambdaValidar:
+    Type: AWS::Lambda::Function
+    DependsOn: LogsLambdaValidar
+    Properties:
+      FunctionName: nadia-sf-validar-entrada
+      Description: Valida o lote na Bronze, compara schema com o Catalog e registra particoes novas.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: validar_entrada.lambda_handler
+      MemorySize: 256
+      Timeout: 120
+      Role: !GetAtt RoleLambdaValidar.Arn
+      Code:
+        S3Bucket: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" }
+        S3Key: !Sub "scripts/lambdas/validar_entrada-${Versao}.zip"
+      Environment:
+        Variables:
+          DB_BRONZE: !Sub
+            - "${P}_bronze"
+            - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+          PREFIXO_BRONZE: bronze/
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: orquestracao }]
+
+  # ------------------------------------------------------------------ Lambda: comparar baseline
+  RoleLambdaBaseline:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: role-lambda-comparar-baseline
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: menor-privilegio
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LerHistoricoDeMetricas
+                Effect: Allow
+                Action: cloudwatch:GetMetricData
+                Resource: "*"
+              - Sid: PublicarSomenteNoNamespaceDoProjeto
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: { StringEquals: { "cloudwatch:namespace": PipelineMRO } }
+              - Sid: EscreverLogsDaPropriaFuncao
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${LogsLambdaBaseline.Arn}"
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: observabilidade }]
+
+  LambdaBaseline:
+    Type: AWS::Lambda::Function
+    DependsOn: LogsLambdaBaseline
+    Properties:
+      FunctionName: nadia-sf-comparar-baseline
+      Description: Compara a duracao da execucao com a media de 30 dias e publica metricas PipelineMRO.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: comparar_baseline.lambda_handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt RoleLambdaBaseline.Arn
+      Code:
+        S3Bucket: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" }
+        S3Key: !Sub "scripts/lambdas/comparar_baseline-${Versao}.zip"
+      Environment:
+        Variables:
+          NAMESPACE: PipelineMRO
+          BASELINE_PADRAO_SEG: !Ref BaselinePadraoSeg
+          TOLERANCIA: !Ref Tolerancia
+          JANELA_DIAS: "30"
+          MIN_AMOSTRAS: "3"
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: observabilidade }]
+
+  # ------------------------------------------------------------------ Role da Step Function
+  RoleMaquina:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: role-sfn-pipeline-mro
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: menor-privilegio
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ExecutarSomenteOsJobsDoPipeline
+                Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun, glue:GetJobRuns, glue:BatchStopJobRun]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/job_bronze_silver_faturas"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/job_bronze_silver_dimensoes"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/job_silver_gold_modelo"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:job/job_cdc_produtos"
+              - Sid: ExecutarSomenteOsCrawlersDoPipeline
+                Effect: Allow
+                Action: [glue:StartCrawler, glue:GetCrawler]
+                Resource:
+                  - !Sub
+                    - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:crawler/${C}"
+                    - { C: { "Fn::ImportValue": !Sub "${StackFundacao}-BronzeCrawler" } }
+                  - !Sub
+                    - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:crawler/${C}"
+                    - { C: { "Fn::ImportValue": !Sub "${StackFundacao}-GoldCrawler" } }
+              - Sid: InvocarSomenteAsLambdasDoPipeline
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt LambdaValidar.Arn
+                  - !Sub "${LambdaValidar.Arn}:*"
+                  - !GetAtt LambdaBaseline.Arn
+                  - !Sub "${LambdaBaseline.Arn}:*"
+              - Sid: ConsultarAthenaSomenteNoWorkgroupDoProjeto
+                Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults, athena:StopQueryExecution, athena:GetWorkGroup]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${P}_wg"
+                  - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+              - Sid: LerCatalogoDaQuarentenaParaOAthena
+                Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetPartitions]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+                  - !Sub
+                    - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${P}_silver"
+                    - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+                  - !Sub
+                    - "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${P}_silver/quarentena_faturas"
+                    - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+              - Sid: LerSomenteAQuarentenaNoS3
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${B}/silver/quarentena_faturas/*"
+                  - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+              - Sid: ListarSomentePrefixosUsados
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${B}"
+                  - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+              - Sid: GravarResultadosDoAthena
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${B}/athena-results/*"
+                  - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+              - Sid: PublicarSomenteNoTopicoDeAlertas
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:nadia-pipeline-alertas"
+              - Sid: EntregarLogsDaMaquinaDeEstados
+                Effect: Allow
+                Action: [logs:CreateLogDelivery, logs:GetLogDelivery, logs:UpdateLogDelivery, logs:DeleteLogDelivery,
+                         logs:ListLogDeliveries, logs:PutResourcePolicy, logs:DescribeResourcePolicies, logs:DescribeLogGroups]
+                Resource: "*"
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: orquestracao }]
+
+  # ------------------------------------------------------------------ KMS + SNS (alertas criptografados)
+  # A permissao de uso da chave fica SO na politica da chave (sem kms:* na role): a role da Step Function
+  # usa a chave apenas quando a chamada vem do SNS.
+  ChaveAlertas:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    Properties:
+      Description: Criptografia do topico SNS de alertas do pipeline MRO
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: "2012-10-17"
+        Id: politica-chave-pipeline-mro-sns
+        Statement:
+          - Sid: ContaAdministraAChave
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: StepFunctionUsaAChaveSomenteViaSNS
+            Effect: Allow
+            Principal: { AWS: !GetAtt RoleMaquina.Arn }
+            Action: [kms:GenerateDataKey, kms:Decrypt]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "sns.${AWS::Region}.amazonaws.com"
+                "kms:CallerAccount": !Ref AWS::AccountId
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: notificacoes }]
+
+  AliasChave:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/pipeline-mro-sns
+      TargetKeyId: !Ref ChaveAlertas
+
+  TopicoAlertas:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: nadia-pipeline-alertas
+      DisplayName: Pipeline MRO
+      KmsMasterKeyId: !Ref ChaveAlertas
+      SignatureVersion: "2"
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: notificacoes }]
+
+  PoliticaTopico:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref TopicoAlertas]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Id: politica-topico-alertas-pipeline-mro
+        Statement:
+          - Sid: ContaGerenciaOTopico
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: [SNS:GetTopicAttributes, SNS:SetTopicAttributes, SNS:AddPermission, SNS:RemovePermission,
+                     SNS:DeleteTopic, SNS:Subscribe, SNS:ListSubscriptionsByTopic]
+            Resource: !Ref TopicoAlertas
+          - Sid: SomenteAStepFunctionPublica
+            Effect: Allow
+            Principal: { AWS: !GetAtt RoleMaquina.Arn }
+            Action: SNS:Publish
+            Resource: !Ref TopicoAlertas
+          - Sid: NegaPublicacaoDeQualquerOutroPrincipal
+            Effect: Deny
+            Principal: "*"
+            Action: SNS:Publish
+            Resource: !Ref TopicoAlertas
+            Condition: { StringNotEquals: { "aws:PrincipalArn": !GetAtt RoleMaquina.Arn } }
+          - Sid: ExigeConexaoCriptografadaTLS
+            Effect: Deny
+            Principal: "*"
+            Action: SNS:Publish
+            Resource: !Ref TopicoAlertas
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  AssinaturaEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref TopicoAlertas
+      Protocol: email
+      Endpoint: !Ref EmailAlertas
+
+  # ------------------------------------------------------------------ Tabela da quarentena (Athena sem crawler)
+  # O job de faturas grava a quarentena direto no S3 (Parquet, particionado por data_ingestao).
+  # Partition projection: o Athena calcula as particoes pelo nome da pasta, sem crawler e sem MSCK REPAIR.
+  TabelaQuarentena:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Sub
+        - "${P}_silver"
+        - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+      TableInput:
+        Name: quarentena_faturas
+        Description: Faturas rejeitadas (preco ou quantidade invalidos) com a coluna motivo. Retencao de 90 dias.
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.data_ingestao.type: date
+          projection.data_ingestao.format: yyyy-MM-dd
+          projection.data_ingestao.range: "2024-01-01,NOW"
+          projection.data_ingestao.interval: "1"
+          projection.data_ingestao.interval.unit: DAYS
+          storage.location.template: !Sub
+            - "s3://${B}/silver/quarentena_faturas/data_ingestao=${!data_ingestao}/"
+            - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+        PartitionKeys:
+          - { Name: data_ingestao, Type: string }
+        StorageDescriptor:
+          Location: !Sub
+            - "s3://${B}/silver/quarentena_faturas/"
+            - { B: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" } }
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - { Name: codigo_fatura, Type: bigint }
+            - { Name: data_fatura, Type: date }
+            - { Name: item, Type: string }
+            - { Name: preco_unitario, Type: double }
+            - { Name: quantidade, Type: int }
+            - { Name: codigo_aeronave, Type: int }
+            - { Name: criado_em, Type: timestamp }
+            - { Name: responsavel, Type: string }
+            - { Name: email_responsavel, Type: string, Comment: "Dado pessoal sem mascara: acesso restrito; expira em 90 dias" }
+            - { Name: descricao, Type: string }
+            - { Name: chave_produto, Type: string }
+            - { Name: ano, Type: int }
+            - { Name: mes, Type: int }
+            - { Name: motivo, Type: string }
+
+  # ------------------------------------------------------------------ Maquina de estados
+  Maquina:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: pipeline-mro-principal
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt RoleMaquina.Arn
+      DefinitionS3Location:
+        Bucket: { "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" }
+        Key: !Sub "scripts/stepfunctions/pipeline-mro-principal-${Versao}.asl.json"
+      DefinitionSubstitutions:
+        FnValidarArn: !GetAtt LambdaValidar.Arn
+        FnBaselineArn: !GetAtt LambdaBaseline.Arn
+        CrawlerBronze: { "Fn::ImportValue": !Sub "${StackFundacao}-BronzeCrawler" }
+        CrawlerGold: { "Fn::ImportValue": !Sub "${StackFundacao}-GoldCrawler" }
+        JobFaturas: job_bronze_silver_faturas
+        JobDimensoes: job_bronze_silver_dimensoes
+        JobGold: job_silver_gold_modelo
+        JobCdc: job_cdc_produtos
+        IncluirJdbc: !Ref IncluirJdbc
+        WorkGroup: !Sub
+          - "${P}_wg"
+          - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+        DbSilver: !Sub
+          - "${P}_silver"
+          - { P: { "Fn::ImportValue": !Sub "${StackFundacao}-Prefixo" } }
+        TopicoArn: !Ref TopicoAlertas
+        NomePipeline: mro-faturas
+      LoggingConfiguration:
+        Level: ERROR
+        IncludeExecutionData: false
+        Destinations:
+          - CloudWatchLogsLogGroup: { LogGroupArn: !GetAtt LogsMaquina.Arn }
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: orquestracao }]
+
+  # ------------------------------------------------------------------ Evento: 1 execucao por lote
+  RoleEventBridge:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: role-eventbridge-pipeline-mro
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: iniciar-somente-a-maquina
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: IniciarSomenteAMaquinaDoPipeline
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref Maquina
+      Tags: [{ Key: projeto, Value: pipeline-mro }, { Key: componente, Value: orquestracao }]
+
+  RegraLoteBronze:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: mro-lote-bronze-chegou
+      Description: Dispara a maquina de estados quando o marcador _SUCCESS de um lote chega na Bronze.
+      State: ENABLED
+      EventPattern:
+        source: ["aws.s3"]
+        detail-type: ["Object Created"]
+        detail:
+          bucket:
+            name: [{ "Fn::ImportValue": !Sub "${StackFundacao}-Bucket" }]
+          object:
+            key: [{ wildcard: "bronze/*/_SUCCESS" }]
+      Targets:
+        - Id: maquina-pipeline-mro
+          Arn: !Ref Maquina
+          RoleArn: !GetAtt RoleEventBridge.Arn
+
+  # ------------------------------------------------------------------ Painel (observabilidade)
+  Painel:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: pipeline-mro
+      DashboardBody: !Sub |
+        {"widgets":[
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Duracao do pipeline (s) x baseline","region":"${AWS::Region}","stat":"Average","period":86400,
+            "metrics":[["PipelineMRO","DuracaoSegundos","Pipeline","mro-faturas",{"label":"duracao"}]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Registros em quarentena","region":"${AWS::Region}","stat":"Maximum","period":86400,
+            "metrics":[["PipelineMRO","RegistrosQuarentena","Pipeline","mro-faturas"]]}},
+          {"type":"metric","x":0,"y":6,"width":24,"height":6,"properties":{"title":"Execucoes da maquina de estados","region":"${AWS::Region}","stat":"Sum","period":86400,
+            "metrics":[["AWS/States","ExecutionsSucceeded","StateMachineArn","${Maquina}"],[".","ExecutionsFailed",".","."],[".","ExecutionsTimedOut",".","."]]}}
+        ]}
+
+Outputs:
+  MaquinaArn:
+    Value: !Ref Maquina
+  TopicoArn:
+    Value: !Ref TopicoAlertas
+  ChaveKms:
+    Value: !Ref AliasChave

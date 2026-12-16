@@ -1,0 +1,22 @@
+{
+  "source": [
+    "aws.s3"
+  ],
+  "detail-type": [
+    "Object Created"
+  ],
+  "detail": {
+    "bucket": {
+      "name": [
+        "mro-datalake-143568252698-us-east-2"
+      ]
+    },
+    "object": {
+      "key": [
+        {
+          "wildcard": "bronze/*/_SUCCESS"
+        }
+      ]
+    }
+  }
+}

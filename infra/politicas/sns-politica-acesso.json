@@ -1,0 +1,56 @@
+{
+  "Version": "2012-10-17",
+  "Id": "politica-topico-alertas-pipeline-mro",
+  "Statement": [
+    {
+      "Sid": "ContaGerenciaOTopico",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::143568252698:root"
+      },
+      "Action": [
+        "SNS:GetTopicAttributes",
+        "SNS:SetTopicAttributes",
+        "SNS:AddPermission",
+        "SNS:RemovePermission",
+        "SNS:DeleteTopic",
+        "SNS:Subscribe",
+        "SNS:ListSubscriptionsByTopic"
+      ],
+      "Resource": "arn:aws:sns:us-east-2:143568252698:nadia-pipeline-alertas"
+    },
+    {
+      "Sid": "SomenteAStepFunctionPublica",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::143568252698:role/role-sfn-pipeline-mro"
+      },
+      "Action": "SNS:Publish",
+      "Resource": "arn:aws:sns:us-east-2:143568252698:nadia-pipeline-alertas"
+    },
+    {
+      "Sid": "NegaPublicacaoDeQualquerOutroPrincipal",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "SNS:Publish",
+      "Resource": "arn:aws:sns:us-east-2:143568252698:nadia-pipeline-alertas",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::143568252698:role/role-sfn-pipeline-mro"
+        }
+      }
+    },
+    {
+      "Sid": "ExigeConexaoCriptografadaTLS",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "SNS:Publish",
+      "Resource": "arn:aws:sns:us-east-2:143568252698:nadia-pipeline-alertas",
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    }
+  ]
+}

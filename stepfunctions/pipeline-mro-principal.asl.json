@@ -1,0 +1,597 @@
+{
+  "Comment": "Pipeline MRO (Standard): Bronze -> Silver (faturas || dimensoes [+ CDC JDBC]) -> Gold, com validacao de schema, registro de particoes, retentativas, quarentena no Athena, baseline e alertas SNS criptografados",
+  "QueryLanguage": "JSONPath",
+  "StartAt": "Configurar",
+  "TimeoutSeconds": 7200,
+  "States": {
+    "Configurar": {
+      "Type": "Pass",
+      "Result": {
+        "jdbc": "${IncluirJdbc}"
+      },
+      "ResultPath": "$.config",
+      "Next": "ValidarEntrada"
+    },
+    "ValidarEntrada": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FnValidarArn}",
+        "Payload": {
+          "bucket.$": "$.detail.bucket.name",
+          "key.$": "$.detail.object.key"
+        }
+      },
+      "ResultSelector": {
+        "tabela.$": "$.Payload.tabela",
+        "schema_mudou.$": "$.Payload.schema_mudou",
+        "particoes_registradas.$": "$.Payload.particoes_registradas",
+        "motivo.$": "$.Payload.motivo"
+      },
+      "ResultPath": "$.validacao",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException",
+            "Lambda.AWSLambdaException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "SchemaMudou?"
+    },
+    "SchemaMudou?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validacao.schema_mudou",
+          "BooleanEquals": true,
+          "Next": "IniciarCrawlerBronze"
+        }
+      ],
+      "Default": "ProcessarBronzeSilver"
+    },
+    "IniciarCrawlerBronze": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": {
+        "Name": "${CrawlerBronze}"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.CrawlerRunningException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 5,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "AguardarCrawlerBronze"
+    },
+    "AguardarCrawlerBronze": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "VerificarCrawlerBronze"
+    },
+    "VerificarCrawlerBronze": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
+      "Parameters": {
+        "Name": "${CrawlerBronze}"
+      },
+      "ResultSelector": {
+        "info.$": "$.Crawler"
+      },
+      "ResultPath": "$.crawler",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "CrawlerBronzeTerminou?"
+    },
+    "CrawlerBronzeTerminou?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.crawler.info.State",
+          "StringEquals": "READY",
+          "Next": "ResultadoCrawlerBronze?"
+        }
+      ],
+      "Default": "AguardarCrawlerBronze"
+    },
+    "ResultadoCrawlerBronze?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Not": {
+            "Variable": "$.crawler.info.LastCrawl.Status",
+            "IsPresent": true
+          },
+          "Next": "ProcessarBronzeSilver"
+        },
+        {
+          "Variable": "$.crawler.info.LastCrawl.Status",
+          "StringEquals": "FAILED",
+          "Next": "CrawlerBronzeFalhou"
+        }
+      ],
+      "Default": "ProcessarBronzeSilver"
+    },
+    "CrawlerBronzeFalhou": {
+      "Type": "Pass",
+      "Result": {
+        "Error": "CrawlerBronzeFalhou",
+        "Cause": "O crawler terminou com status FAILED"
+      },
+      "ResultPath": "$.erro",
+      "Next": "NotificarFalha"
+    },
+    "ProcessarBronzeSilver": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "JobBronzeSilverFaturas",
+          "States": {
+            "JobBronzeSilverFaturas": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${JobFaturas}"
+              },
+              "ResultPath": null,
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Glue.ConcurrentRunsExceededException"
+                  ],
+                  "IntervalSeconds": 120,
+                  "MaxAttempts": 5,
+                  "BackoffRate": 1.5
+                },
+                {
+                  "ErrorEquals": [
+                    "States.TaskFailed",
+                    "Glue.AWSGlueException"
+                  ],
+                  "IntervalSeconds": 60,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "JobBronzeSilverDimensoes",
+          "States": {
+            "JobBronzeSilverDimensoes": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${JobDimensoes}"
+              },
+              "ResultPath": null,
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Glue.ConcurrentRunsExceededException"
+                  ],
+                  "IntervalSeconds": 120,
+                  "MaxAttempts": 5,
+                  "BackoffRate": 1.5
+                },
+                {
+                  "ErrorEquals": [
+                    "States.TaskFailed",
+                    "Glue.AWSGlueException"
+                  ],
+                  "IntervalSeconds": 60,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "FonteJdbcAtiva?"
+            },
+            "FonteJdbcAtiva?": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "Variable": "$.config.jdbc",
+                  "StringEquals": "true",
+                  "Next": "JobCdcProdutosJdbc"
+                }
+              ],
+              "Default": "SemFonteJdbc"
+            },
+            "JobCdcProdutosJdbc": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::glue:startJobRun.sync",
+              "Parameters": {
+                "JobName": "${JobCdc}"
+              },
+              "ResultPath": null,
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Glue.ConcurrentRunsExceededException"
+                  ],
+                  "IntervalSeconds": 120,
+                  "MaxAttempts": 5,
+                  "BackoffRate": 1.5
+                },
+                {
+                  "ErrorEquals": [
+                    "States.TaskFailed",
+                    "Glue.AWSGlueException"
+                  ],
+                  "IntervalSeconds": 60,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2
+                }
+              ],
+              "End": true
+            },
+            "SemFonteJdbc": {
+              "Type": "Pass",
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": null,
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "JobSilverGold"
+    },
+    "JobSilverGold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${JobGold}"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException"
+          ],
+          "IntervalSeconds": 120,
+          "MaxAttempts": 5,
+          "BackoffRate": 1.5
+        },
+        {
+          "ErrorEquals": [
+            "States.TaskFailed",
+            "Glue.AWSGlueException"
+          ],
+          "IntervalSeconds": 60,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "IniciarCrawlerGold",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ]
+    },
+    "IniciarCrawlerGold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": {
+        "Name": "${CrawlerGold}"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.CrawlerRunningException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 5,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "AguardarCrawlerGold"
+    },
+    "AguardarCrawlerGold": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "VerificarCrawlerGold"
+    },
+    "VerificarCrawlerGold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
+      "Parameters": {
+        "Name": "${CrawlerGold}"
+      },
+      "ResultSelector": {
+        "info.$": "$.Crawler"
+      },
+      "ResultPath": "$.crawler",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "CrawlerGoldTerminou?"
+    },
+    "CrawlerGoldTerminou?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.crawler.info.State",
+          "StringEquals": "READY",
+          "Next": "ResultadoCrawlerGold?"
+        }
+      ],
+      "Default": "AguardarCrawlerGold"
+    },
+    "ResultadoCrawlerGold?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Not": {
+            "Variable": "$.crawler.info.LastCrawl.Status",
+            "IsPresent": true
+          },
+          "Next": "ChecarQualidade"
+        },
+        {
+          "Variable": "$.crawler.info.LastCrawl.Status",
+          "StringEquals": "FAILED",
+          "Next": "CrawlerGoldFalhou"
+        }
+      ],
+      "Default": "ChecarQualidade"
+    },
+    "CrawlerGoldFalhou": {
+      "Type": "Pass",
+      "Result": {
+        "Error": "CrawlerGoldFalhou",
+        "Cause": "O crawler terminou com status FAILED"
+      },
+      "ResultPath": "$.erro",
+      "Next": "NotificarFalha"
+    },
+    "ChecarQualidade": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::athena:startQueryExecution.sync",
+      "Parameters": {
+        "QueryString": "SELECT COUNT(*) FROM \"${DbSilver}\".\"quarentena_faturas\"",
+        "WorkGroup": "${WorkGroup}"
+      },
+      "ResultSelector": {
+        "id.$": "$.QueryExecution.QueryExecutionId"
+      },
+      "ResultPath": "$.consulta",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "ObterResultadoQualidade"
+    },
+    "ObterResultadoQualidade": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::athena:getQueryResults",
+      "Parameters": {
+        "QueryExecutionId.$": "$.consulta.id"
+      },
+      "ResultSelector": {
+        "registros_quarentena.$": "$.ResultSet.Rows[1].Data[0].VarCharValue"
+      },
+      "ResultPath": "$.qualidade",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "CompararBaseline"
+    },
+    "CompararBaseline": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${FnBaselineArn}",
+        "Payload": {
+          "pipeline": "${NomePipeline}",
+          "inicio.$": "$$.Execution.StartTime",
+          "registros_quarentena.$": "$.qualidade.registros_quarentena"
+        }
+      },
+      "ResultSelector": {
+        "duracao_seg.$": "$.Payload.duracao_seg",
+        "baseline_seg.$": "$.Payload.baseline_seg",
+        "acima_baseline.$": "$.Payload.acima_baseline",
+        "amostras_baseline.$": "$.Payload.amostras_baseline"
+      },
+      "ResultPath": "$.desempenho",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException",
+            "Lambda.AWSLambdaException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "AcimaDoBaseline?"
+    },
+    "AcimaDoBaseline?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.desempenho.acima_baseline",
+          "BooleanEquals": true,
+          "Next": "NotificarLentidao"
+        }
+      ],
+      "Default": "NotificarSucesso"
+    },
+    "NotificarLentidao": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicoArn}",
+        "Subject": "[ALERTA] Pipeline MRO acima do baseline",
+        "Message.$": "States.Format('Execucao {} levou {} s (baseline: {} s, {} execucoes no historico). Registros em quarentena: {}.', $$.Execution.Name, $.desempenho.duracao_seg, $.desempenho.baseline_seg, $.desempenho.amostras_baseline, $.qualidade.registros_quarentena)"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "SNS.SdkClientException",
+            "SNS.InternalErrorException",
+            "SNS.ThrottledException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "Sucesso"
+    },
+    "NotificarSucesso": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicoArn}",
+        "Subject": "[OK] Pipeline MRO concluido",
+        "Message.$": "States.Format('Execucao {} concluida em {} s (baseline: {} s). Registros em quarentena: {}. Particoes novas registradas sem crawler: {}.', $$.Execution.Name, $.desempenho.duracao_seg, $.desempenho.baseline_seg, $.qualidade.registros_quarentena, $.validacao.particoes_registradas)"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "SNS.SdkClientException",
+            "SNS.InternalErrorException",
+            "SNS.ThrottledException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "Sucesso"
+    },
+    "NotificarFalha": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicoArn}",
+        "Subject": "[FALHA] Pipeline MRO",
+        "Message.$": "States.Format('Execucao {} falhou. Erro: {}. Causa: {}', $$.Execution.Name, $.erro.Error, $.erro.Cause)"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "SNS.SdkClientException",
+            "SNS.InternalErrorException",
+            "SNS.ThrottledException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Next": "FalhaPipeline"
+    },
+    "Sucesso": {
+      "Type": "Succeed"
+    },
+    "FalhaPipeline": {
+      "Type": "Fail",
+      "Error": "PipelineFalhou",
+      "Cause": "Uma etapa falhou depois de esgotar as retentativas. Ver o e-mail [FALHA] e o historico da execucao."
+    }
+  }
+}

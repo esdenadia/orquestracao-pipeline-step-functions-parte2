@@ -1,0 +1,33 @@
+{
+  "Version": "2012-10-17",
+  "Id": "politica-chave-pipeline-mro-sns",
+  "Statement": [
+    {
+      "Sid": "ContaAdministraAChave",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::143568252698:root"
+      },
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "StepFunctionUsaAChaveSomenteViaSNS",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::143568252698:role/role-sfn-pipeline-mro"
+      },
+      "Action": [
+        "kms:GenerateDataKey",
+        "kms:Decrypt"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "sns.us-east-2.amazonaws.com",
+          "kms:CallerAccount": "143568252698"
+        }
+      }
+    }
+  ]
+}

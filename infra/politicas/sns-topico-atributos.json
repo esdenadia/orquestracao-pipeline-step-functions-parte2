@@ -1,0 +1,18 @@
+{
+  "Name": "nadia-pipeline-alertas",
+  "Type": "Standard",
+  "DisplayName": "Pipeline MRO",
+  "KmsMasterKeyId": "alias/pipeline-mro-sns",
+  "SignatureVersion": "2",
+  "Tags": {
+    "projeto": "pipeline-mro",
+    "componente": "notificacoes"
+  },
+  "Assinaturas": [
+    {
+      "Protocol": "email",
+      "Endpoint": "SEU-EMAIL@exemplo.com",
+      "Observacao": "exige confirmacao pelo link enviado por e-mail"
+    }
+  ]
+}

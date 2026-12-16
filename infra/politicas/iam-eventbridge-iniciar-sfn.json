@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "IniciarSomenteAMaquinaDoPipeline",
+      "Effect": "Allow",
+      "Action": "states:StartExecution",
+      "Resource": "arn:aws:states:us-east-2:143568252698:stateMachine:pipeline-mro-principal"
+    }
+  ]
+}

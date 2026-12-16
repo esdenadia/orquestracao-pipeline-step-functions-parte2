@@ -1,0 +1,12 @@
+{
+  "level": "ERROR",
+  "includeExecutionData": false,
+  "destinations": [
+    {
+      "cloudWatchLogsLogGroup": {
+        "logGroupArn": "arn:aws:logs:us-east-2:143568252698:log-group:/aws/vendedlogs/states/pipeline-mro-principal:*"
+      }
+    }
+  ],
+  "RetencaoDoGrupoDeLogsDias": 14
+}

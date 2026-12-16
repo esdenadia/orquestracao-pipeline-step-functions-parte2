@@ -1,0 +1,44 @@
+{
+  "Rules": [
+    {
+      "ID": "bronze-reter-365-dias",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "bronze/"
+      },
+      "Expiration": {
+        "Days": 365
+      }
+    },
+    {
+      "ID": "quarentena-reter-90-dias",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "silver/quarentena_faturas/"
+      },
+      "Expiration": {
+        "Days": 90
+      }
+    },
+    {
+      "ID": "resultados-athena-expiram",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "athena-results/"
+      },
+      "Expiration": {
+        "Days": 30
+      }
+    },
+    {
+      "ID": "abortar-uploads-incompletos",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": ""
+      },
+      "AbortIncompleteMultipartUpload": {
+        "DaysAfterInitiation": 7
+      }
+    }
+  ]
+}

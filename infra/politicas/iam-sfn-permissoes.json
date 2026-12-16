@@ -1,0 +1,139 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ExecutarSomenteOsJobsDoPipeline",
+      "Effect": "Allow",
+      "Action": [
+        "glue:StartJobRun",
+        "glue:GetJobRun",
+        "glue:GetJobRuns",
+        "glue:BatchStopJobRun"
+      ],
+      "Resource": [
+        "arn:aws:glue:us-east-2:143568252698:job/job_bronze_silver_faturas",
+        "arn:aws:glue:us-east-2:143568252698:job/job_bronze_silver_dimensoes",
+        "arn:aws:glue:us-east-2:143568252698:job/job_silver_gold_modelo",
+        "arn:aws:glue:us-east-2:143568252698:job/job_cdc_produtos"
+      ]
+    },
+    {
+      "Sid": "ExecutarSomenteOsCrawlersDoPipeline",
+      "Effect": "Allow",
+      "Action": [
+        "glue:StartCrawler",
+        "glue:GetCrawler"
+      ],
+      "Resource": [
+        "arn:aws:glue:us-east-2:143568252698:crawler/crawler_mro_bronze",
+        "arn:aws:glue:us-east-2:143568252698:crawler/crawler_mro_gold"
+      ]
+    },
+    {
+      "Sid": "InvocarSomenteAsLambdasDoPipeline",
+      "Effect": "Allow",
+      "Action": "lambda:InvokeFunction",
+      "Resource": [
+        "arn:aws:lambda:us-east-2:143568252698:function:nadia-sf-validar-entrada",
+        "arn:aws:lambda:us-east-2:143568252698:function:nadia-sf-validar-entrada:*",
+        "arn:aws:lambda:us-east-2:143568252698:function:nadia-sf-comparar-baseline",
+        "arn:aws:lambda:us-east-2:143568252698:function:nadia-sf-comparar-baseline:*"
+      ]
+    },
+    {
+      "Sid": "ConsultarAthenaSomenteNoWorkgroupDoProjeto",
+      "Effect": "Allow",
+      "Action": [
+        "athena:StartQueryExecution",
+        "athena:GetQueryExecution",
+        "athena:GetQueryResults",
+        "athena:StopQueryExecution",
+        "athena:GetWorkGroup"
+      ],
+      "Resource": "arn:aws:athena:us-east-2:143568252698:workgroup/mro_wg"
+    },
+    {
+      "Sid": "LerCatalogoDaSilverParaOAthena",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetDatabase",
+        "glue:GetTable",
+        "glue:GetPartitions"
+      ],
+      "Resource": [
+        "arn:aws:glue:us-east-2:143568252698:catalog",
+        "arn:aws:glue:us-east-2:143568252698:database/mro_silver",
+        "arn:aws:glue:us-east-2:143568252698:table/mro_silver/quarentena_faturas"
+      ]
+    },
+    {
+      "Sid": "LerSomenteAQuarentenaNoS3",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::mro-datalake-143568252698-us-east-2/silver/quarentena_faturas/*"
+    },
+    {
+      "Sid": "ListarSomentePrefixosUsados",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": "arn:aws:s3:::mro-datalake-143568252698-us-east-2",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "silver/quarentena_faturas/*",
+            "athena-results/*",
+            ""
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "GravarResultadosDoAthena",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": "arn:aws:s3:::mro-datalake-143568252698-us-east-2/athena-results/*"
+    },
+    {
+      "Sid": "PublicarSomenteNoTopicoDeAlertas",
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:us-east-2:143568252698:nadia-pipeline-alertas"
+    },
+    {
+      "Sid": "UsarAChaveSomenteViaSNS",
+      "Effect": "Allow",
+      "Action": [
+        "kms:GenerateDataKey",
+        "kms:Decrypt"
+      ],
+      "Resource": "arn:aws:kms:us-east-2:143568252698:key/ID-DA-CHAVE-pipeline-mro-sns",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "sns.us-east-2.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "EntregarLogsDaMaquinaDeEstados",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogDelivery",
+        "logs:GetLogDelivery",
+        "logs:UpdateLogDelivery",
+        "logs:DeleteLogDelivery",
+        "logs:ListLogDeliveries",
+        "logs:PutResourcePolicy",
+        "logs:DescribeResourcePolicies",
+        "logs:DescribeLogGroups"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LerSomenteAZonaBronze",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::mro-datalake-143568252698-us-east-2/bronze/*"
+    },
+    {
+      "Sid": "ListarSomenteAZonaBronze",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::mro-datalake-143568252698-us-east-2",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": "bronze/*"
+        }
+      }
+    },
+    {
+      "Sid": "SchemaEParticoesDaBronze",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetTable",
+        "glue:GetPartitions",
+        "glue:BatchCreatePartition"
+      ],
+      "Resource": [
+        "arn:aws:glue:us-east-2:143568252698:catalog",
+        "arn:aws:glue:us-east-2:143568252698:database/mro_bronze",
+        "arn:aws:glue:us-east-2:143568252698:table/mro_bronze/*"
+      ]
+    },
+    {
+      "Sid": "EscreverLogsDaPropriaFuncao",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-2:143568252698:log-group:/aws/lambda/nadia-sf-validar-entrada:*"
+    }
+  ]
+}
