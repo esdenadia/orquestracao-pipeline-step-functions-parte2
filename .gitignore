@@ -1,0 +1,7 @@
+dados/saida/
+*credentials*.csv
+*.pem
+.env
+.aws/
+__pycache__/
+*.pyc
